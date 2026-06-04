@@ -42,14 +42,27 @@ const DOMAIN_COLORS: Record<string, string> = {
 };
 
 type NodeStage = 'bud' | 'flower' | 'fruit' | 'leaf';
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type D3G = d3.Selection<SVGGElement, unknown, any, any>;
 
 const NODE_SPACING    = 52;
-const FIRST_NODE_DIST = 50; /* assez loin du tronc pour éviter le chevauchement */
-const TIP_EXTRA       = 32; /* = FIRST_NODE_DIST - 18, so gap last-node→"+" ≈ 50 */
+const FIRST_NODE_DIST = 50;
+const TIP_EXTRA       = 32;
 const TRUNK_H_MIN     = 260;
+const BBOX_PAD        = 60;  // marge interne de la bbox géométrique
+const FOCUS_OPACITY   = 0.12;
+const FOCUS_BLUR      = 4;   // px
 
-/* Ordre d'avancement : Feuille (plus mature) → Bourgeon (moins mature) */
 const STAGE_ORDER: Record<string, number> = { leaf: 0, fruit: 1, flower: 2, bud: 3 };
+
+interface Bbox { minX: number; minY: number; maxX: number; maxY: number }
+
+function mergeBbox(a: Bbox, b: Bbox): Bbox {
+  return {
+    minX: Math.min(a.minX, b.minX), maxX: Math.max(a.maxX, b.maxX),
+    minY: Math.min(a.minY, b.minY), maxY: Math.max(a.maxY, b.maxY),
+  };
+}
 
 function wrapTitle(title: string, maxChars = 14): [string, string] {
   if (title.length <= maxChars) return [title, ''];
@@ -69,10 +82,7 @@ function leafPath(r: number) {
   return `M 0 ${-r} Q ${r * 1.1} ${-r * 0.1}, 0 ${r} Q ${-r * 1.1} ${-r * 0.1}, 0 ${-r} Z`;
 }
 
-function appendNodeShape(
-  group: d3.Selection<SVGGElement, unknown, SVGGElement, unknown>,
-  stage: NodeStage, r: number, color: string, selected: boolean,
-) {
+function appendNodeShape(group: D3G, stage: NodeStage, r: number, color: string, selected: boolean) {
   const stroke = selected ? '#ffffff' : 'none';
   const sw = selected ? 2 : 0;
   switch (stage) {
@@ -129,11 +139,8 @@ function bezierBranch(x1: number, y1: number, x2: number, y2: number) {
   return `M ${x1} ${y1} C ${x1} ${y1 + dy}, ${x2} ${y2 - dy * 0.5}, ${x2} ${y2}`;
 }
 
-function appendAddButton(
-  g: d3.Selection<SVGGElement, unknown, null, undefined>,
-  x: number, y: number, onClick: () => void,
-) {
-  const btn = g.append('g')
+function appendAddButton(tg: D3G, x: number, y: number, onClick: () => void) {
+  const btn = tg.append('g')
     .attr('transform', `translate(${x},${y})`)
     .attr('cursor', 'pointer')
     .on('click', (e) => { e.stopPropagation(); onClick(); });
@@ -155,10 +162,35 @@ const TreeCanvas = ({
 }: TreeCanvasProps) => {
   const svgRef = useRef<SVGSVGElement>(null);
   const [selectedDetail, setSelectedDetail] = useState<IdeaDetail | null>(null);
-  const [loadingDetail, setLoadingDetail] = useState(false);
-  const [detailError, setDetailError] = useState(false);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [loadingDetail, setLoadingDetail]   = useState(false);
+  const [detailError, setDetailError]       = useState(false);
+  const [selectedId, setSelectedId]         = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+
+  /* ── Zoom Prezi ──────────────────────────────────────────── */
+  const [focusedBranchId, setFocusedBranchId] = useState<string | null>(null);
+  const focusedBranchIdRef = useRef<string | null>(null);
+  const zoomRef     = useRef<d3.ZoomBehavior<SVGSVGElement, unknown> | null>(null);
+  const unfocusRef  = useRef<(() => void) | null>(null); // déclenche la transition de sortie
+
+  const zoomToGlobal = () => {
+    setFocusedBranchId(null);
+    focusedBranchIdRef.current = null;
+    unfocusRef.current?.();
+    if (!svgRef.current || !zoomRef.current) return;
+    d3.select(svgRef.current)
+      .transition().duration(600).ease(d3.easeCubicInOut)
+      .call(zoomRef.current.transform, d3.zoomIdentity);
+  };
+
+  /* Escape → retour vue globale */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && focusedBranchIdRef.current) zoomToGlobal();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   const openDetail = (idea: IdeaNode) => {
     abortRef.current?.abort();
@@ -186,126 +218,156 @@ const TreeCanvas = ({
     setSelectedId(null);
   };
 
-  /* Ouvre la modale depuis un déclencheur externe (ex: résultat de recherche) */
   useEffect(() => {
     if (!requestOpenIdeaId || !tree) return;
     const idea = tree.ideas.find(i => i.id === requestOpenIdeaId);
-    if (idea) {
-      openDetail(idea);
-      onIdeaOpened?.();
-    }
+    if (idea) { openDetail(idea); onIdeaOpened?.(); }
   }, [requestOpenIdeaId]);
 
+  /* ── Rendu principal ─────────────────────────────────────── */
   useEffect(() => {
     if (!tree || !svgRef.current) return;
-    const t = tree; // alias pour les closures imbriquées (TypeScript narrowing)
+    const treeData = tree;
 
     const width  = svgRef.current.clientWidth;
     const height = svgRef.current.clientHeight;
     const cx = width / 2;
     const cy = Math.round(height * 0.76);
 
+    /* Sauvegarder zoom courant (préserve la position lors de rerenders selectedId) */
+    const savedTransform = zoomRef.current
+      ? d3.zoomTransform(svgRef.current)
+      : d3.zoomIdentity;
+
     const svg = d3.select(svgRef.current);
     svg.selectAll('*').remove();
 
+    /* ── Dégradés ─────────────────────────────────────────── */
     const defs = svg.append('defs');
-
-    /* Tronc */
     const trunkGrad = defs.append('linearGradient').attr('id', 'trunk-grad')
       .attr('x1', '0%').attr('y1', '100%').attr('x2', '0%').attr('y2', '0%');
     trunkGrad.append('stop').attr('offset', '0%').attr('stop-color', '#3b2510');
     trunkGrad.append('stop').attr('offset', '100%').attr('stop-color', '#7a5c38');
 
-    /* Ciel — du haut (bleu profond) vers la base du tronc (bleu horizon clair) */
     const skyGrad = defs.append('linearGradient').attr('id', 'sky-grad')
       .attr('gradientUnits', 'userSpaceOnUse')
       .attr('x1', '0').attr('y1', '0').attr('x2', '0').attr('y2', String(cy));
     skyGrad.append('stop').attr('offset', '0%').attr('stop-color', '#6bb4d4');
     skyGrad.append('stop').attr('offset', '100%').attr('stop-color', '#c9e9f7');
 
-    /* Sol — de la base du tronc (vert herbe) vers le bas (vert profond) */
     const groundGrad = defs.append('linearGradient').attr('id', 'ground-grad')
       .attr('gradientUnits', 'userSpaceOnUse')
       .attr('x1', '0').attr('y1', String(cy)).attr('x2', '0').attr('y2', String(height));
     groundGrad.append('stop').attr('offset', '0%').attr('stop-color', '#8dc97c');
     groundGrad.append('stop').attr('offset', '100%').attr('stop-color', '#4a7a2e');
 
+    /* ── Groupe zoomable ──────────────────────────────────── */
     const g = svg.append('g');
-    svg.call(
-      d3.zoom<SVGSVGElement, unknown>()
-        .scaleExtent([0.25, 3])
-        .on('zoom', (e) => g.attr('transform', e.transform))
-    );
+    const zoomBehavior = d3.zoom<SVGSVGElement, unknown>()
+      .scaleExtent([0.25, 6])
+      .on('zoom', (e) => g.attr('transform', e.transform));
+    svg.call(zoomBehavior);
+    zoomRef.current = zoomBehavior;
 
-    /* Arrière-plan adaptatif dans le groupe zoomable — suit le zoom et le pan */
+    /* ── Arrière-plans (jamais atténués) ─────────────────── */
+    const onBgClick = () => {
+      if (!focusedBranchIdRef.current) return;
+      setFocusedBranchId(null);
+      focusedBranchIdRef.current = null;
+      unfocusRef.current?.();
+      d3.select(svgRef.current!)
+        .transition().duration(600).ease(d3.easeCubicInOut)
+        .call(zoomBehavior.transform, d3.zoomIdentity);
+    };
     g.append('rect').attr('x', -100000).attr('y', -100000)
       .attr('width', 200000).attr('height', 100000 + cy)
-      .attr('fill', 'url(#sky-grad)');
+      .attr('fill', 'url(#sky-grad)').on('click', onBgClick);
     g.append('rect').attr('x', -100000).attr('y', cy)
       .attr('width', 200000).attr('height', 100000)
-      .attr('fill', 'url(#ground-grad)');
+      .attr('fill', 'url(#ground-grad)').on('click', onBgClick);
 
-    /* ── Socle ───────────────────────────────────────────────── */
-    g.append('ellipse').attr('cx', cx).attr('cy', cy + 16)
+    /* ── Couche décorative (tronc, socle, racines) ────────── */
+    const decorLayer = g.append('g').attr('data-layer', 'decor');
+
+    decorLayer.append('ellipse').attr('cx', cx).attr('cy', cy + 16)
       .attr('rx', 120).attr('ry', 20)
       .attr('fill', '#3b2510').attr('opacity', 0.75);
 
-    /* ── Racines dans le sol ─────────────────────────────────── */
-    const seeds = t.trunkValues;
+    const seeds = treeData.trunkValues;
     const rootDepth = 62;
     seeds.forEach((value, i) => {
       const spacing = Math.min(seeds.length * 48, 220) / Math.max(seeds.length - 1, 1);
       const rx = cx + (i - (seeds.length - 1) / 2) * spacing;
       const ry = cy + rootDepth;
-      /* courbe bézier : part du pied du tronc, s'éloigne latéralement */
-      g.append('path')
+      decorLayer.append('path')
         .attr('d', `M ${cx} ${cy + 8} C ${cx} ${cy + 35}, ${rx} ${cy + 35}, ${rx} ${ry}`)
         .attr('stroke', '#5c3818').attr('stroke-width', 2.5)
         .attr('fill', 'none').attr('opacity', 0.75).attr('stroke-linecap', 'round');
-      /* nœud terminal de la racine */
-      g.append('circle').attr('cx', rx).attr('cy', ry).attr('r', 3.5)
+      decorLayer.append('circle').attr('cx', rx).attr('cy', ry).attr('r', 3.5)
         .attr('fill', '#a5d6a7').attr('opacity', 0.9);
-      /* nom de la valeur fondatrice */
       const anchor = Math.abs(rx - cx) < 6 ? 'middle' : rx > cx ? 'start' : 'end';
       const lx = rx + (Math.abs(rx - cx) < 6 ? 0 : rx > cx ? 6 : -6);
-      g.append('text').attr('x', lx).attr('y', ry + 14)
+      decorLayer.append('text').attr('x', lx).attr('y', ry + 14)
         .attr('text-anchor', anchor)
         .attr('fill', '#d4f0d4').attr('font-size', '10px').attr('font-weight', '500')
         .attr('stroke', 'rgba(20,50,10,0.75)').attr('stroke-width', '2.5').attr('paint-order', 'stroke fill')
         .text(value.name);
     });
 
-    /* bouton + graine */
-    appendAddButton(g, cx + 100, cy + 16, () => onRequestCreate(undefined));
+    appendAddButton(decorLayer, cx + 100, cy + 16, () => onRequestCreate(undefined));
 
-    /* ── Layout : tronc grandit selon les branches racines ───── */
-    const rootBranches = t.branches.filter(b => b.parentBranchId === null);
+    /* Layout tronc */
+    const rootBranches = treeData.branches.filter(b => b.parentBranchId === null);
     const totalLevels  = Math.ceil(rootBranches.length / 2);
-    /* 80 px minimum entre niveaux de branches (zone = 70 % du tronc) */
     const trunkH = Math.max(TRUNK_H_MIN, Math.round(Math.max(0, totalLevels - 1) * 80 / 0.70));
 
-    /* ── Tronc ───────────────────────────────────────────────── */
-    g.append('path').attr('d', trunkPath(cx, cy, trunkH))
+    decorLayer.append('path').attr('d', trunkPath(cx, cy, trunkH))
       .attr('fill', 'url(#trunk-grad)')
       .attr('filter', 'drop-shadow(0 4px 10px rgba(0,0,0,0.28))');
 
-    /* ── Rendu récursif d'une branche et de ses sous-branches ── */
+    /* ── Helper : transitions focus/unfocus ───────────────── */
+    const applyFocus = (focusedId: string) => {
+      /* Atténuer décor + idées tronc */
+      g.selectAll<SVGGElement, unknown>('[data-layer="decor"], [data-layer="trunk-ideas"]')
+        .transition().duration(600).ease(d3.easeCubicInOut)
+        .style('opacity', String(FOCUS_OPACITY))
+        .styleTween('filter', () => (t: number) => `blur(${t * FOCUS_BLUR}px)`);
+      /* Atténuer les autres branches */
+      g.selectAll<SVGGElement, unknown>('[data-layer="branch"]')
+        .filter(function () { return d3.select(this).attr('data-branch-id') !== focusedId; })
+        .transition().duration(600).ease(d3.easeCubicInOut)
+        .style('opacity', String(FOCUS_OPACITY))
+        .styleTween('filter', () => (t: number) => `blur(${t * FOCUS_BLUR}px)`);
+    };
+
+    const applyUnfocus = () => {
+      g.selectAll<SVGGElement, unknown>('[data-layer]')
+        .transition().duration(600).ease(d3.easeCubicInOut)
+        .style('opacity', '1')
+        .styleTween('filter', () => (t: number) => `blur(${(1 - t) * FOCUS_BLUR}px)`)
+        .on('end', function () { d3.select(this).style('filter', null).style('opacity', null); });
+    };
+
+    /* Exposer applyUnfocus via ref (appelé par zoomToGlobal et bgClick) */
+    unfocusRef.current = applyUnfocus;
+
+    /* ── Rendu récursif : retourne la bbox géométrique ────── */
     function renderBranchAt(
+      targetG: D3G,
       branch: Branch,
       attachX: number,
       attachY: number,
-      angleDeg: number,   // angle depuis la verticale (+ = droite, - = gauche)
-      depth: number,      // 0 = racine, 1 = enfant, 2 = petit-enfant
-      animDelay: number,  // index pour l'animation d'entrée
-      colorFrac: number,  // 0-1 pour interpolation de couleur
-    ): void {
+      angleDeg: number,
+      depth: number,
+      animDelay: number,
+      colorFrac: number,
+    ): Bbox {
       const angleRad = angleDeg * (Math.PI / 180);
       const unitX    = Math.sin(angleRad);
       const unitY    = -Math.cos(angleRad);
       const side     = angleDeg >= 0 ? 1 : -1;
 
-      /* Nœuds triés par avancement */
-      const branchIdeas = t.ideas
+      const branchIdeas = treeData.ideas
         .filter(idea => idea.branchId === branch.id)
         .sort((a, b) => {
           const sa = LEVEL_TO_STAGE[a.level] ?? 'bud';
@@ -314,10 +376,9 @@ const TreeCanvas = ({
         });
       const ideaCount = branchIdeas.length;
 
-      /* Les sous-branches sont plus courtes */
-      const lenMult    = [1, 0.72, 0.56][depth] ?? 0.56;
-      const nodeStep   = NODE_SPACING * lenMult;
-      const firstDist  = FIRST_NODE_DIST * lenMult;
+      const lenMult   = [1, 0.72, 0.56][depth] ?? 0.56;
+      const nodeStep  = NODE_SPACING * lenMult;
+      const firstDist = FIRST_NODE_DIST * lenMult;
       const branchLength = Math.max(
         60 * lenMult,
         firstDist + Math.max(0, ideaCount - 1) * nodeStep + TIP_EXTRA * lenMult,
@@ -326,20 +387,25 @@ const TreeCanvas = ({
       const bx = attachX + unitX * branchLength;
       const by = attachY + unitY * branchLength;
 
-      /* Épaisseur */
+      /* Bbox initialisée avec les extrémités de la branche */
+      let bbox: Bbox = {
+        minX: Math.min(attachX, bx) - BBOX_PAD,
+        maxX: Math.max(attachX, bx) + BBOX_PAD,
+        minY: Math.min(attachY, by) - BBOX_PAD,
+        maxY: Math.max(attachY, by) + BBOX_PAD,
+      };
+
       const sw = depth === 0
         ? Math.max(2.5, Math.min(ideaCount * 1.2 + 3, 14))
         : Math.max(1.5, Math.min(ideaCount * 0.8 + 2.5, 9 - depth * 2));
 
-      /* Couleur */
       const branchColor = depth === 0
         ? d3.interpolateRgb('#8b6340', '#7aaa50')(colorFrac)
         : depth === 1
           ? d3.interpolateRgb('#7aaa50', '#5a9a40')(colorFrac)
           : '#4a8830';
 
-      /* Courbe bézier */
-      const pathEl = g.append('path')
+      const pathEl = targetG.append('path')
         .attr('d', bezierBranch(attachX, attachY, bx, by))
         .attr('stroke', branchColor).attr('stroke-width', sw)
         .attr('stroke-linecap', 'round').attr('fill', 'none');
@@ -352,19 +418,18 @@ const TreeCanvas = ({
       if (depth === 0) {
         const labelAnchor = side > 0 ? 'start' : 'end';
         const labelX = cx + side * 42;
-        const labelY = attachY - 5;
-        g.append('text').attr('x', labelX).attr('y', labelY)
+        bbox.minX = Math.min(bbox.minX, cx - 120);
+        bbox.maxX = Math.max(bbox.maxX, cx + 120);
+        bbox.minY = Math.min(bbox.minY, attachY - 20);
+        targetG.append('text').attr('x', labelX).attr('y', attachY - 5)
           .attr('text-anchor', labelAnchor)
           .attr('fill', '#5a4030').attr('font-size', '11px').attr('font-weight', '500')
           .attr('letter-spacing', '0.3px')
           .attr('stroke', 'rgba(255,252,245,0.9)').attr('stroke-width', '3').attr('paint-order', 'stroke fill')
           .text(branch.name);
       } else {
-        /* Sous-branche : étiquette près du point d'attache */
         const labelAnchor = side > 0 ? 'start' : 'end';
-        const labelX = attachX + side * 14;
-        const labelY = attachY - 4;
-        g.append('text').attr('x', labelX).attr('y', labelY)
+        targetG.append('text').attr('x', attachX + side * 14).attr('y', attachY - 4)
           .attr('text-anchor', labelAnchor)
           .attr('fill', '#4a5530').attr('font-size', '9px').attr('font-weight', '500')
           .attr('stroke', 'rgba(255,252,245,0.85)').attr('stroke-width', '2.5').attr('paint-order', 'stroke fill')
@@ -373,12 +438,12 @@ const TreeCanvas = ({
 
       const pathNode = pathEl.node() as SVGPathElement;
 
-      /* ── Nœuds ────────────────────────────────────────────── */
+      /* ── Nœuds idées ────────────────────────────────────── */
       branchIdeas.forEach((idea: IdeaNode, j: number) => {
-        const dist = firstDist + j * nodeStep;
-        const alt  = j % 2 === 0 ? -1 : 1;
-        const t    = Math.min(dist / branchLength, 0.98);
-        const pt   = pathNode.getPointAtLength(t * totalLen);
+        const dist   = firstDist + j * nodeStep;
+        const alt    = j % 2 === 0 ? -1 : 1;
+        const tFrac  = Math.min(dist / branchLength, 0.98);
+        const pt     = pathNode.getPointAtLength(tFrac * totalLen);
         const nx = pt.x, ny = pt.y;
 
         const stage      = (LEVEL_TO_STAGE[idea.level] ?? 'bud') as NodeStage;
@@ -386,17 +451,25 @@ const TreeCanvas = ({
         const radius     = 7 + idea.voteCount * 0.5;
         const isSelected = selectedId === idea.id;
 
-        const nodeG = g.append('g')
+        /* Accumuler dans la bbox */
+        bbox = mergeBbox(bbox, {
+          minX: nx - radius - 70,
+          maxX: nx + radius + 70,
+          minY: ny - radius - 16,
+          maxY: ny + radius + 16,
+        });
+
+        const nodeG = targetG.append('g')
           .attr('transform', `translate(${nx},${ny})`)
           .attr('cursor', 'pointer').attr('tabindex', '0')
           .on('click', () => openDetail(idea))
           .on('keydown', (e) => { if (e.key === 'Enter') openDetail(idea); });
 
-        appendNodeShape(nodeG as never, stage, radius, baseColor, isSelected);
+        appendNodeShape(nodeG, stage, radius, baseColor, isSelected);
 
         const eps    = 1;
-        const ptA    = pathNode.getPointAtLength(Math.max(0,        t * totalLen - eps));
-        const ptB    = pathNode.getPointAtLength(Math.min(totalLen, t * totalLen + eps));
+        const ptA    = pathNode.getPointAtLength(Math.max(0,        tFrac * totalLen - eps));
+        const ptB    = pathNode.getPointAtLength(Math.min(totalLen, tFrac * totalLen + eps));
         const tanX   = ptB.x - ptA.x, tanY = ptB.y - ptA.y;
         const tanLen = Math.sqrt(tanX * tanX + tanY * tanY) || 1;
         const lpX    = -tanY / tanLen;
@@ -422,7 +495,6 @@ const TreeCanvas = ({
             .attr('stroke', 'rgba(255,252,245,0.9)').attr('stroke-width', '3').attr('paint-order', 'stroke fill')
             .text(line2);
         }
-
         nodeG.append('title')
           .text(`${idea.title}\nÉtape: ${STAGE_LABELS[stage]}\nScore: ${idea.averageScore.toFixed(1)}/10`);
 
@@ -436,77 +508,96 @@ const TreeCanvas = ({
       });
 
       /* ── Sous-branches récursives ─────────────────────────── */
-      const children = t.branches.filter(b => b.parentBranchId === branch.id);
+      const children = treeData.branches.filter(b => b.parentBranchId === branch.id);
 
       if (children.length > 0) {
-        /* Éventail plus large pour éviter la superposition.
-           Enfant unique : déviation latérale de 22° vers l'extérieur.
-           Plusieurs enfants : 42° entre chaque frère. */
         const spread = 42;
         children.forEach((child, ci) => {
           const childOffset = children.length === 1
-            ? side * 22                                             // seul enfant → déviation côté extérieur
-            : (ci - (children.length - 1) / 2) * spread;          // plusieurs → éventail centré
-          renderBranchAt(
-            child, bx, by,
+            ? side * 22
+            : (ci - (children.length - 1) / 2) * spread;
+          const childBbox = renderBranchAt(
+            targetG, child, bx, by,
             angleDeg + childOffset,
-            depth + 1,
-            animDelay + ci + 1,
-            colorFrac,
+            depth + 1, animDelay + ci + 1, colorFrac,
           );
+          bbox = mergeBbox(bbox, childBbox);
         });
-
-        /* Bouton + idée décalé perpendiculairement (évite le chevauchement avec les sous-branches) */
-        const perpX = -unitY;  // perpendiculaire à la direction de la branche
-        const perpY =  unitX;
-        appendAddButton(
-          g,
-          bx + perpX * side * 22,
-          by + perpY * side * 22,
-          () => onRequestCreate(branch.id),
-        );
+        const perpX = -unitY, perpY = unitX;
+        appendAddButton(targetG, bx + perpX * side * 22, by + perpY * side * 22, () => onRequestCreate(branch.id));
       } else {
-        /* Pas de sous-branche : bouton + dans le prolongement classique */
-        appendAddButton(g, bx + unitX * 18, by + unitY * 18, () => onRequestCreate(branch.id));
+        appendAddButton(targetG, bx + unitX * 18, by + unitY * 18, () => onRequestCreate(branch.id));
       }
+
+      /* ── Clic Prezi sur la branche racine (bbox complète connue ici) ── */
+      if (depth === 0) {
+        pathEl.attr('cursor', 'pointer').on('click', (e) => {
+          e.stopPropagation();
+          if (focusedBranchIdRef.current === branch.id) return;
+
+          setFocusedBranchId(branch.id);
+          focusedBranchIdRef.current = branch.id;
+
+          /* Zoom : cadrer la bbox du sous-arbre dans ~85 % du viewport */
+          const bboxW = bbox.maxX - bbox.minX;
+          const bboxH = bbox.maxY - bbox.minY;
+          const scale = Math.min((width * 0.85) / bboxW, (height * 0.85) / bboxH, 5);
+          const midX  = (bbox.minX + bbox.maxX) / 2;
+          const midY  = (bbox.minY + bbox.maxY) / 2;
+          const tx    = width  / 2 - scale * midX;
+          const ty    = height / 2 - scale * midY;
+
+          d3.select(svgRef.current!)
+            .transition().duration(600).ease(d3.easeCubicInOut)
+            .call(zoomBehavior.transform, d3.zoomIdentity.translate(tx, ty).scale(scale));
+
+          applyFocus(branch.id);
+        });
+      }
+
+      return bbox;
     }
 
-    /* ── Branches racines alternées sur le tronc ─────────────── */
+    /* ── Branches racines (chacune dans sa couche) ────────── */
     rootBranches.forEach((branch, i) => {
       const side       = i % 2 === 0 ? 1 : -1;
       const levelIndex = Math.floor(i / 2);
       const levelFrac  = totalLevels > 1 ? levelIndex / (totalLevels - 1) : 0.5;
+      const attachY    = cy - trunkH * (0.20 + levelFrac * 0.70);
+      const attachX    = cx + side * 10;
+      const angleDeg   = side * (58 - levelFrac * 32);
 
-      const attachY  = cy - trunkH * (0.20 + levelFrac * 0.70);
-      const attachX  = cx + side * 10;
-      const angleDeg = side * (58 - levelFrac * 32);
+      const branchLayer = g.append('g')
+        .attr('data-layer', 'branch')
+        .attr('data-branch-id', branch.id);
 
-      renderBranchAt(branch, attachX, attachY, angleDeg, 0, i, levelFrac);
+      renderBranchAt(branchLayer, branch, attachX, attachY, angleDeg, 0, i, levelFrac);
     });
 
-    /* ── Idées sans branche (au-dessus du tronc) ─────────────── */
-    const rootIdeas = t.ideas.filter(idea => idea.branchId === null);
+    /* ── Idées sans branche (au-dessus du tronc) ─────────── */
+    const trunkIdeasLayer = g.append('g').attr('data-layer', 'trunk-ideas');
+    const rootIdeas = treeData.ideas.filter(idea => idea.branchId === null);
     const trunkTopY = cy - trunkH;
     rootIdeas.forEach((idea, j) => {
       const nx = cx + (j - (rootIdeas.length - 1) / 2) * 52;
       const ny = trunkTopY - 26 - j * 28;
-      const stage     = (LEVEL_TO_STAGE[idea.level] ?? 'bud') as NodeStage;
-      const baseColor = DOMAIN_COLORS[idea.domain] ?? STAGE_COLORS[stage];
-      const radius    = 7 + idea.voteCount * 0.5;
+      const stage      = (LEVEL_TO_STAGE[idea.level] ?? 'bud') as NodeStage;
+      const baseColor  = DOMAIN_COLORS[idea.domain] ?? STAGE_COLORS[stage];
+      const radius     = 7 + idea.voteCount * 0.5;
       const isSelected = selectedId === idea.id;
 
-      g.append('line')
+      trunkIdeasLayer.append('line')
         .attr('x1', cx).attr('y1', trunkTopY)
         .attr('x2', nx).attr('y2', ny + radius)
         .attr('stroke', '#5c4030').attr('stroke-width', 1.5).attr('opacity', 0.4);
 
-      const nodeG = g.append('g')
+      const nodeG = trunkIdeasLayer.append('g')
         .attr('transform', `translate(${nx},${ny})`)
         .attr('cursor', 'pointer').attr('tabindex', '0')
         .on('click', () => openDetail(idea))
         .on('keydown', (e) => { if (e.key === 'Enter') openDetail(idea); });
 
-      appendNodeShape(nodeG as never, stage, radius, baseColor, isSelected);
+      appendNodeShape(nodeG, stage, radius, baseColor, isSelected);
 
       const labelX = nx < cx ? -(radius + 10) : (radius + 10);
       const textAnchor = nx < cx ? 'end' : 'start';
@@ -521,10 +612,8 @@ const TreeCanvas = ({
           .attr('stroke', 'rgba(255,252,245,0.9)').attr('stroke-width', '3').attr('paint-order', 'stroke fill')
           .text(rl2);
       }
-
       nodeG.append('title')
         .text(`${idea.title}\nÉtape: ${STAGE_LABELS[stage]}\nScore: ${idea.averageScore.toFixed(1)}/10`);
-
       nodeG
         .on('mouseenter', function () {
           d3.select(this).transition().duration(150).attr('transform', `translate(${nx},${ny}) scale(1.5)`);
@@ -534,14 +623,50 @@ const TreeCanvas = ({
         });
     });
 
+    /* Restaurer zoom sauvegardé */
+    svg.call(zoomBehavior.transform, savedTransform);
+
+    /* Restaurer l'effet focus si une branche était active (ex: rerender sur selectedId) */
+    if (focusedBranchIdRef.current) {
+      const fid = focusedBranchIdRef.current;
+      g.selectAll<SVGGElement, unknown>('[data-layer="decor"], [data-layer="trunk-ideas"]')
+        .style('opacity', String(FOCUS_OPACITY)).style('filter', `blur(${FOCUS_BLUR}px)`);
+      g.selectAll<SVGGElement, unknown>('[data-layer="branch"]')
+        .filter(function () { return d3.select(this).attr('data-branch-id') !== fid; })
+        .style('opacity', String(FOCUS_OPACITY)).style('filter', `blur(${FOCUS_BLUR}px)`);
+    }
+
   }, [tree, selectedId]);
 
   const closeModal = () => { setSelectedDetail(null); setSelectedId(null); };
   const stage = selectedDetail ? LEVEL_TO_STAGE[selectedDetail.level] : null;
+  const focusedBranchName = focusedBranchId
+    ? (tree?.branches.find(b => b.id === focusedBranchId)?.name ?? '')
+    : '';
 
   return (
     <div style={{ position: 'relative', width: '100%', height: '100%' }}>
       <svg ref={svgRef} width="100%" height="100%" />
+
+      {/* ── Bouton Retour Prezi ─────────────────────────────── */}
+      {focusedBranchId && (
+        <button
+          type="button"
+          onClick={zoomToGlobal}
+          style={{
+            position: 'absolute', top: '16px', left: '16px', zIndex: 10,
+            background: 'var(--bg-panel)', border: '1px solid var(--border)',
+            borderRadius: '8px', color: 'var(--text-primary)',
+            padding: '8px 14px', cursor: 'pointer',
+            display: 'flex', alignItems: 'center', gap: '6px',
+            fontSize: '13px', fontWeight: 500,
+            boxShadow: '0 2px 12px rgba(0,0,0,0.14)',
+          }}
+          title="Revenir à la vue globale (Échap)"
+        >
+          ← {focusedBranchName}
+        </button>
+      )}
 
       {loadingDetail && (
         <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(0,0,0,0.35)', zIndex: 50 }}>
