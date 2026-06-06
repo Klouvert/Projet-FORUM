@@ -43,9 +43,6 @@ const STAGE_COLORS: Record<string, string> = {
   fruit:  '#ffcc80',
   leaf:   '#a5d6a7',
 };
-const STAGE_LABELS: Record<string, string> = {
-  bud: 'Bourgeon', flower: 'Fleur', fruit: 'Fruit', leaf: 'Feuille',
-};
 const DOMAIN_COLORS: Record<string, string> = {
   ecology: '#66bb6a', social: '#ef5350', economy: '#42a5f5', culture: '#ffa726',
 };
@@ -260,8 +257,34 @@ const TreeCanvas = ({
       ? d3.zoomTransform(svgRef.current)
       : d3.zoomIdentity;
 
+    const container = svgRef.current.parentElement as HTMLElement;
     const svg = d3.select(svgRef.current);
     svg.selectAll('*').remove();
+    d3.select(container).selectAll('.tree-tooltip').remove();
+
+    /* ── Tooltip flottant ─────────────────────────────────── */
+    const tipDiv = d3.select(container).append('div')
+      .attr('class', 'tree-tooltip')
+      .style('position', 'absolute').style('pointer-events', 'none')
+      .style('background', 'rgba(18,10,4,0.92)').style('color', '#e8dfd4')
+      .style('padding', '5px 10px').style('border-radius', '6px')
+      .style('font-size', '12px').style('line-height', '1.45')
+      .style('max-width', '220px').style('white-space', 'normal')
+      .style('box-shadow', '0 2px 8px rgba(0,0,0,0.4)')
+      .style('z-index', '200').style('opacity', '0')
+      .style('transition', 'opacity 0.15s ease')
+      .style('transform', 'translateX(-50%)');
+
+    const showTip = (event: Event, text: string) => {
+      const el = event.currentTarget as Element;
+      const er = el.getBoundingClientRect();
+      const cr = container.getBoundingClientRect();
+      tipDiv.style('opacity', '1')
+        .style('left', `${er.left - cr.left + er.width / 2}px`)
+        .style('top', `${er.top - cr.top - 36}px`)
+        .text(text);
+    };
+    const hideTip = () => tipDiv.style('opacity', '0');
 
     /* ── Dégradés ─────────────────────────────────────────── */
     const defs = svg.append('defs');
@@ -339,24 +362,20 @@ const TreeCanvas = ({
         .attr('fill', '#d4f0d4').attr('font-size', '10px').attr('font-weight', '500')
         .attr('stroke', 'rgba(20,50,10,0.75)').attr('stroke-width', '2.5').attr('paint-order', 'stroke fill')
         .text(value.name);
-      rootG.append('title').text(
-        value.description ? `${value.name}\n${value.description}` : value.name
-      );
-      rootG.on('mouseenter', function () {
+      rootG.on('mouseenter', function (event) {
         d3.select(this).select('circle').attr('r', 5.5).attr('fill', '#c8e6c9');
+        showTip(event as Event, value.description ? `${value.name} — ${value.description}` : value.name);
       }).on('mouseleave', function () {
         d3.select(this).select('circle').attr('r', 3.5).attr('fill', '#a5d6a7');
+        hideTip();
       });
     });
-
-    /* Bouton + idée : sur le tronc, centré */
-    appendAddButton(decorLayer, cx, cy - 18, () => onRequestCreate(undefined));
 
     /* Bouton + racine (admin) : à droite de la dernière racine, ou au centre si aucune */
     if (isAdmin) {
       const rightmostX = seeds.length > 0 ? cx + ((seeds.length - 1) / 2) * seedSpacing : cx;
       const addTrunkX  = seeds.length > 0 ? rightmostX + 26 : cx;
-      appendAddButton(decorLayer, addTrunkX, cy + rootDepth, () => setShowCreateTrunk(true), '#f5a623');
+      appendAddButton(decorLayer, addTrunkX, cy + rootDepth - 20, () => setShowCreateTrunk(true), '#f5a623');
     }
 
     /* Layout tronc */
@@ -367,6 +386,9 @@ const TreeCanvas = ({
     decorLayer.append('path').attr('d', trunkPath(cx, cy, trunkH))
       .attr('fill', 'url(#trunk-grad)')
       .attr('filter', 'drop-shadow(0 4px 10px rgba(0,0,0,0.28))');
+
+    /* Bouton + idée : rendu APRÈS le tronc pour ne pas être caché par lui */
+    appendAddButton(decorLayer, cx, cy - 30, () => onRequestCreate(undefined));
 
     /* ── Helper : transitions focus/unfocus ───────────────── */
     const applyFocus = (focusedId: string) => {
@@ -471,7 +493,9 @@ const TreeCanvas = ({
           .attr('letter-spacing', '0.3px').attr('cursor', 'pointer')
           .attr('stroke', 'rgba(255,252,245,0.9)').attr('stroke-width', '3').attr('paint-order', 'stroke fill')
           .text(branch.name)
-          .on('click', (e) => { e.stopPropagation(); setSelectedBranch(branch); });
+          .on('click', (e) => { e.stopPropagation(); setSelectedBranch(branch); })
+          .on('mouseenter', (e) => showTip(e, branch.description ? `${branch.name} — ${branch.description}` : branch.name))
+          .on('mouseleave', hideTip);
       } else {
         const labelAnchor = side > 0 ? 'start' : 'end';
         targetG.append('text').attr('x', attachX + side * 14).attr('y', attachY - 4)
@@ -480,7 +504,9 @@ const TreeCanvas = ({
           .attr('cursor', 'pointer')
           .attr('stroke', 'rgba(255,252,245,0.85)').attr('stroke-width', '2.5').attr('paint-order', 'stroke fill')
           .text(branch.name)
-          .on('click', (e) => { e.stopPropagation(); setSelectedBranch(branch); });
+          .on('click', (e) => { e.stopPropagation(); setSelectedBranch(branch); })
+          .on('mouseenter', (e) => showTip(e, branch.description ? `${branch.name} — ${branch.description}` : branch.name))
+          .on('mouseleave', hideTip);
       }
 
       const pathNode = pathEl.node() as SVGPathElement;
@@ -542,15 +568,14 @@ const TreeCanvas = ({
             .attr('stroke', 'rgba(255,252,245,0.9)').attr('stroke-width', '3').attr('paint-order', 'stroke fill')
             .text(line2);
         }
-        nodeG.append('title')
-          .text(`${idea.title}\nÉtape: ${STAGE_LABELS[stage]}\nScore: ${idea.averageScore.toFixed(1)}/10`);
-
         nodeG
-          .on('mouseenter', function () {
+          .on('mouseenter', function (event) {
             d3.select(this).transition().duration(150).attr('transform', `translate(${nx},${ny}) scale(1.5)`);
+            showTip(event as Event, idea.title);
           })
           .on('mouseleave', function () {
             d3.select(this).transition().duration(150).attr('transform', `translate(${nx},${ny}) scale(1)`);
+            hideTip();
           });
       });
 
@@ -661,14 +686,14 @@ const TreeCanvas = ({
           .attr('stroke', 'rgba(255,252,245,0.9)').attr('stroke-width', '3').attr('paint-order', 'stroke fill')
           .text(rl2);
       }
-      nodeG.append('title')
-        .text(`${idea.title}\nÉtape: ${STAGE_LABELS[stage]}\nScore: ${idea.averageScore.toFixed(1)}/10`);
       nodeG
-        .on('mouseenter', function () {
+        .on('mouseenter', function (event) {
           d3.select(this).transition().duration(150).attr('transform', `translate(${nx},${ny}) scale(1.5)`);
+          showTip(event as Event, idea.title);
         })
         .on('mouseleave', function () {
           d3.select(this).transition().duration(150).attr('transform', `translate(${nx},${ny}) scale(1)`);
+          hideTip();
         });
     });
 
