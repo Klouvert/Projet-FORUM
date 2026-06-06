@@ -81,6 +81,8 @@ const Home = () => {
           onCreateTrunkValue={createTrunkValue}
           onUpdateTrunkValue={updateTrunkValue}
           onDeleteTrunkValue={deleteTrunkValue}
+          onUpdateBranch={updateBranch}
+          onDeleteBranch={deleteBranch}
           requestOpenIdeaId={searchIdeaId}
           onIdeaOpened={() => setSearchIdeaId(null)}
         />

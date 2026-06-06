@@ -9,6 +9,7 @@ import FruitModal from '../modals/FruitModal';
 import FeuilleModal from '../modals/FeuilleModal';
 import TrunkValueModal from '../modals/TrunkValueModal';
 import CreateTrunkValueModal from '../modals/CreateTrunkValueModal';
+import BranchModal from '../modals/BranchModal';
 import ErrorBanner from '../ui/ErrorBanner';
 import TreeLegend from './TreeLegend';
 
@@ -29,6 +30,8 @@ interface TreeCanvasProps {
   onCreateTrunkValue: (name: string, description: string) => Promise<void>;
   onUpdateTrunkValue: (id: string, name: string, description: string) => Promise<void>;
   onDeleteTrunkValue: (id: string) => Promise<void>;
+  onUpdateBranch: (id: string, name: string, description?: string) => Promise<void>;
+  onDeleteBranch: (id: string) => Promise<void>;
   requestOpenIdeaId?: string | null;
   onIdeaOpened?: () => void;
 }
@@ -166,6 +169,7 @@ const TreeCanvas = ({
   onVoteIdea, onAddArgument, onAddAmendment, onPromote, onRequestCreate,
   onDeleteIdea, onUpdateIdea, onUpdateArgument, onDeleteArgument, onUpdateAmendment, onDeleteAmendment,
   onCreateTrunkValue, onUpdateTrunkValue, onDeleteTrunkValue,
+  onUpdateBranch, onDeleteBranch,
   requestOpenIdeaId, onIdeaOpened,
 }: TreeCanvasProps) => {
   const svgRef = useRef<SVGSVGElement>(null);
@@ -179,15 +183,20 @@ const TreeCanvas = ({
   const [selectedTrunkValue, setSelectedTrunkValue] = useState<TrunkValue | null>(null);
   const [showCreateTrunk, setShowCreateTrunk]       = useState(false);
 
+  /* ── Branch modal ────────────────────────────────────────── */
+  const [selectedBranch, setSelectedBranch] = useState<Branch | null>(null);
+
   /* ── Zoom Prezi ──────────────────────────────────────────── */
   const [focusedBranchId, setFocusedBranchId] = useState<string | null>(null);
-  const focusedBranchIdRef = useRef<string | null>(null);
+  const focusedBranchIdRef     = useRef<string | null>(null); // id de la branche focalisée (affichage)
+  const focusedRootBranchIdRef = useRef<string | null>(null); // id de la couche racine à garder visible
   const zoomRef     = useRef<d3.ZoomBehavior<SVGSVGElement, unknown> | null>(null);
-  const unfocusRef  = useRef<(() => void) | null>(null); // déclenche la transition de sortie
+  const unfocusRef  = useRef<(() => void) | null>(null);
 
   const zoomToGlobal = () => {
     setFocusedBranchId(null);
     focusedBranchIdRef.current = null;
+    focusedRootBranchIdRef.current = null;
     unfocusRef.current?.();
     if (!svgRef.current || !zoomRef.current) return;
     d3.select(svgRef.current)
@@ -340,8 +349,8 @@ const TreeCanvas = ({
       });
     });
 
-    /* Bouton + idée : centré sous le tronc, hors du socle */
-    appendAddButton(decorLayer, cx, cy + 42, () => onRequestCreate(undefined));
+    /* Bouton + idée : sur le tronc, centré */
+    appendAddButton(decorLayer, cx, cy - 18, () => onRequestCreate(undefined));
 
     /* Bouton + racine (admin) : à droite de la dernière racine, ou au centre si aucune */
     if (isAdmin) {
@@ -395,6 +404,7 @@ const TreeCanvas = ({
       depth: number,
       animDelay: number,
       colorFrac: number,
+      rootBranchId: string,
     ): Bbox {
       const angleRad = angleDeg * (Math.PI / 180);
       const unitX    = Math.sin(angleRad);
@@ -448,7 +458,7 @@ const TreeCanvas = ({
         .transition().duration(600).delay(animDelay * 80).ease(d3.easeCubicOut)
         .attr('stroke-dashoffset', 0);
 
-      /* Nom de la branche */
+      /* Nom de la branche — cliquable → BranchModal */
       if (depth === 0) {
         const labelAnchor = side > 0 ? 'start' : 'end';
         const labelX = cx + side * 42;
@@ -458,16 +468,19 @@ const TreeCanvas = ({
         targetG.append('text').attr('x', labelX).attr('y', attachY - 5)
           .attr('text-anchor', labelAnchor)
           .attr('fill', '#5a4030').attr('font-size', '11px').attr('font-weight', '500')
-          .attr('letter-spacing', '0.3px')
+          .attr('letter-spacing', '0.3px').attr('cursor', 'pointer')
           .attr('stroke', 'rgba(255,252,245,0.9)').attr('stroke-width', '3').attr('paint-order', 'stroke fill')
-          .text(branch.name);
+          .text(branch.name)
+          .on('click', (e) => { e.stopPropagation(); setSelectedBranch(branch); });
       } else {
         const labelAnchor = side > 0 ? 'start' : 'end';
         targetG.append('text').attr('x', attachX + side * 14).attr('y', attachY - 4)
           .attr('text-anchor', labelAnchor)
           .attr('fill', '#4a5530').attr('font-size', '9px').attr('font-weight', '500')
+          .attr('cursor', 'pointer')
           .attr('stroke', 'rgba(255,252,245,0.85)').attr('stroke-width', '2.5').attr('paint-order', 'stroke fill')
-          .text(branch.name);
+          .text(branch.name)
+          .on('click', (e) => { e.stopPropagation(); setSelectedBranch(branch); });
       }
 
       const pathNode = pathEl.node() as SVGPathElement;
@@ -554,6 +567,7 @@ const TreeCanvas = ({
             targetG, child, bx, by,
             angleDeg + childOffset,
             depth + 1, animDelay + ci + 1, colorFrac,
+            rootBranchId,
           );
           bbox = mergeBbox(bbox, childBbox);
         });
@@ -563,14 +577,15 @@ const TreeCanvas = ({
         appendAddButton(targetG, bx + unitX * 18, by + unitY * 18, () => onRequestCreate(branch.id));
       }
 
-      /* ── Clic Prezi sur la branche racine (bbox complète connue ici) ── */
-      if (depth === 0) {
+      /* ── Clic Prezi sur les branches de profondeur 0 et 1 ─── */
+      if (depth <= 1) {
         pathEl.attr('cursor', 'pointer').on('click', (e) => {
           e.stopPropagation();
           if (focusedBranchIdRef.current === branch.id) return;
 
           setFocusedBranchId(branch.id);
           focusedBranchIdRef.current = branch.id;
+          focusedRootBranchIdRef.current = rootBranchId;
 
           /* Zoom : cadrer la bbox du sous-arbre dans ~85 % du viewport */
           const bboxW = bbox.maxX - bbox.minX;
@@ -585,7 +600,7 @@ const TreeCanvas = ({
             .transition().duration(600).ease(d3.easeCubicInOut)
             .call(zoomBehavior.transform, d3.zoomIdentity.translate(tx, ty).scale(scale));
 
-          applyFocus(branch.id);
+          applyFocus(rootBranchId);
         });
       }
 
@@ -605,7 +620,7 @@ const TreeCanvas = ({
         .attr('data-layer', 'branch')
         .attr('data-branch-id', branch.id);
 
-      renderBranchAt(branchLayer, branch, attachX, attachY, angleDeg, 0, i, levelFrac);
+      renderBranchAt(branchLayer, branch, attachX, attachY, angleDeg, 0, i, levelFrac, branch.id);
     });
 
     /* ── Idées sans branche (au-dessus du tronc) ─────────── */
@@ -661,12 +676,12 @@ const TreeCanvas = ({
     svg.call(zoomBehavior.transform, savedTransform);
 
     /* Restaurer l'effet focus si une branche était active (ex: rerender sur selectedId) */
-    if (focusedBranchIdRef.current) {
-      const fid = focusedBranchIdRef.current;
+    if (focusedBranchIdRef.current && focusedRootBranchIdRef.current) {
+      const rootId = focusedRootBranchIdRef.current;
       g.selectAll<SVGGElement, unknown>('[data-layer="decor"], [data-layer="trunk-ideas"]')
         .style('opacity', String(FOCUS_OPACITY)).style('filter', `blur(${FOCUS_BLUR}px)`);
       g.selectAll<SVGGElement, unknown>('[data-layer="branch"]')
-        .filter(function () { return d3.select(this).attr('data-branch-id') !== fid; })
+        .filter(function () { return d3.select(this).attr('data-branch-id') !== rootId; })
         .style('opacity', String(FOCUS_OPACITY)).style('filter', `blur(${FOCUS_BLUR}px)`);
     }
 
@@ -718,6 +733,15 @@ const TreeCanvas = ({
       {selectedDetail && stage === 'flower' && <FleurModal    idea={selectedDetail} onClose={closeModal} onVote={onVoteIdea} onAddAmendment={onAddAmendment} onPromote={handlePromote} onDelete={handleDelete} onUpdateIdea={onUpdateIdea} onUpdateAmendment={onUpdateAmendment} onDeleteAmendment={onDeleteAmendment} />}
       {selectedDetail && stage === 'fruit'  && <FruitModal    idea={selectedDetail} onClose={closeModal} onVote={onVoteIdea} onPromote={handlePromote} onDelete={handleDelete} onUpdateIdea={onUpdateIdea} />}
       {selectedDetail && stage === 'leaf'   && <FeuilleModal  idea={selectedDetail} onClose={closeModal} onDelete={handleDelete} onUpdateIdea={onUpdateIdea} />}
+
+      {selectedBranch && (
+        <BranchModal
+          branch={selectedBranch}
+          onClose={() => setSelectedBranch(null)}
+          onUpdate={async (id, name, desc) => { await onUpdateBranch(id, name, desc); setSelectedBranch(null); }}
+          onDelete={onDeleteBranch}
+        />
+      )}
 
       {selectedTrunkValue && (
         <TrunkValueModal
