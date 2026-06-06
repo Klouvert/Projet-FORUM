@@ -1,11 +1,15 @@
 import { useState } from 'react';
 import { useTree } from '../hooks/useTree';
+import { useAuth } from '../context/AuthContext';
 import TreeCanvas from '../components/tree/TreeCanvas';
 import Sidebar from '../components/sidebar/Sidebar';
 import CreateIdeaModal from '../components/modals/CreateIdeaModal';
 import type { Domain, IdeaNode } from '../types';
 
 const Home = () => {
+  const { user } = useAuth();
+  const isAdmin = user?.isAdmin ?? false;
+
   const {
     tree, loading, error,
     voteIdea, addArgument, addAmendment, createIdea, promoteIdea,
@@ -62,6 +66,7 @@ const Home = () => {
       <main className="tree-container" style={{ position: 'relative' }}>
         <TreeCanvas
           tree={tree}
+          isAdmin={isAdmin}
           onVoteIdea={voteIdea}
           onAddArgument={addArgument}
           onAddAmendment={addAmendment}
@@ -73,6 +78,9 @@ const Home = () => {
           onDeleteArgument={deleteArgument}
           onUpdateAmendment={updateAmendment}
           onDeleteAmendment={deleteAmendment}
+          onCreateTrunkValue={createTrunkValue}
+          onUpdateTrunkValue={updateTrunkValue}
+          onDeleteTrunkValue={deleteTrunkValue}
           requestOpenIdeaId={searchIdeaId}
           onIdeaOpened={() => setSearchIdeaId(null)}
         />

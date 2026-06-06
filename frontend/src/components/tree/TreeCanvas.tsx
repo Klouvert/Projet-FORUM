@@ -1,17 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
 import * as d3 from 'd3';
 import api from '../../api/axios';
-import type { Tree, IdeaNode, IdeaDetail, Branch } from '../../types';
+import type { Tree, IdeaNode, IdeaDetail, Branch, TrunkValue } from '../../types';
 import { LEVEL_TO_STAGE } from '../../types';
 import BourGeonModal from '../modals/BourGeonModal';
 import FleurModal from '../modals/FleurModal';
 import FruitModal from '../modals/FruitModal';
 import FeuilleModal from '../modals/FeuilleModal';
+import TrunkValueModal from '../modals/TrunkValueModal';
+import CreateTrunkValueModal from '../modals/CreateTrunkValueModal';
 import ErrorBanner from '../ui/ErrorBanner';
 import TreeLegend from './TreeLegend';
 
 interface TreeCanvasProps {
   tree: Tree | null;
+  isAdmin: boolean;
   onVoteIdea: (ideaId: string, score: number) => Promise<void>;
   onAddArgument: (ideaId: string, content: string, side: 'pour' | 'contre') => Promise<void>;
   onAddAmendment: (ideaId: string, content: string) => Promise<void>;
@@ -23,6 +26,9 @@ interface TreeCanvasProps {
   onDeleteArgument: (id: string) => Promise<void>;
   onUpdateAmendment: (id: string, content: string) => Promise<void>;
   onDeleteAmendment: (id: string) => Promise<void>;
+  onCreateTrunkValue: (name: string, description: string) => Promise<void>;
+  onUpdateTrunkValue: (id: string, name: string, description: string) => Promise<void>;
+  onDeleteTrunkValue: (id: string) => Promise<void>;
   requestOpenIdeaId?: string | null;
   onIdeaOpened?: () => void;
 }
@@ -139,12 +145,12 @@ function bezierBranch(x1: number, y1: number, x2: number, y2: number) {
   return `M ${x1} ${y1} C ${x1} ${y1 + dy}, ${x2} ${y2 - dy * 0.5}, ${x2} ${y2}`;
 }
 
-function appendAddButton(tg: D3G, x: number, y: number, onClick: () => void) {
+function appendAddButton(tg: D3G, x: number, y: number, onClick: () => void, color = '#7e57c2') {
   const btn = tg.append('g')
     .attr('transform', `translate(${x},${y})`)
     .attr('cursor', 'pointer')
     .on('click', (e) => { e.stopPropagation(); onClick(); });
-  btn.append('circle').attr('r', 9).attr('fill', '#7e57c2').attr('opacity', 0.85);
+  btn.append('circle').attr('r', 9).attr('fill', color).attr('opacity', 0.85);
   btn.append('text').attr('text-anchor', 'middle').attr('dy', '0.38em')
     .attr('fill', '#fff').attr('font-size', '15px').attr('font-weight', 'bold').text('+');
   btn.on('mouseenter', function () {
@@ -156,8 +162,10 @@ function appendAddButton(tg: D3G, x: number, y: number, onClick: () => void) {
 
 /* ── Composant ─────────────────────────────────────────────── */
 const TreeCanvas = ({
-  tree, onVoteIdea, onAddArgument, onAddAmendment, onPromote, onRequestCreate,
+  tree, isAdmin,
+  onVoteIdea, onAddArgument, onAddAmendment, onPromote, onRequestCreate,
   onDeleteIdea, onUpdateIdea, onUpdateArgument, onDeleteArgument, onUpdateAmendment, onDeleteAmendment,
+  onCreateTrunkValue, onUpdateTrunkValue, onDeleteTrunkValue,
   requestOpenIdeaId, onIdeaOpened,
 }: TreeCanvasProps) => {
   const svgRef = useRef<SVGSVGElement>(null);
@@ -166,6 +174,10 @@ const TreeCanvas = ({
   const [detailError, setDetailError]       = useState(false);
   const [selectedId, setSelectedId]         = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+
+  /* ── Trunk values ────────────────────────────────────────── */
+  const [selectedTrunkValue, setSelectedTrunkValue] = useState<TrunkValue | null>(null);
+  const [showCreateTrunk, setShowCreateTrunk]       = useState(false);
 
   /* ── Zoom Prezi ──────────────────────────────────────────── */
   const [focusedBranchId, setFocusedBranchId] = useState<string | null>(null);
@@ -295,26 +307,48 @@ const TreeCanvas = ({
 
     const seeds = treeData.trunkValues;
     const rootDepth = 62;
+    const seedSpacing = seeds.length > 1
+      ? Math.min(seeds.length * 48, 220) / (seeds.length - 1)
+      : 0;
+
     seeds.forEach((value, i) => {
-      const spacing = Math.min(seeds.length * 48, 220) / Math.max(seeds.length - 1, 1);
-      const rx = cx + (i - (seeds.length - 1) / 2) * spacing;
+      const rx = cx + (i - (seeds.length - 1) / 2) * seedSpacing;
       const ry = cy + rootDepth;
       decorLayer.append('path')
         .attr('d', `M ${cx} ${cy + 8} C ${cx} ${cy + 35}, ${rx} ${cy + 35}, ${rx} ${ry}`)
         .attr('stroke', '#5c3818').attr('stroke-width', 2.5)
         .attr('fill', 'none').attr('opacity', 0.75).attr('stroke-linecap', 'round');
-      decorLayer.append('circle').attr('cx', rx).attr('cy', ry).attr('r', 3.5)
+
+      const rootG = decorLayer.append('g').attr('cursor', 'pointer')
+        .on('click', (e) => { e.stopPropagation(); setSelectedTrunkValue(value); });
+      rootG.append('circle').attr('cx', rx).attr('cy', ry).attr('r', 3.5)
         .attr('fill', '#a5d6a7').attr('opacity', 0.9);
       const anchor = Math.abs(rx - cx) < 6 ? 'middle' : rx > cx ? 'start' : 'end';
       const lx = rx + (Math.abs(rx - cx) < 6 ? 0 : rx > cx ? 6 : -6);
-      decorLayer.append('text').attr('x', lx).attr('y', ry + 14)
+      rootG.append('text').attr('x', lx).attr('y', ry + 14)
         .attr('text-anchor', anchor)
         .attr('fill', '#d4f0d4').attr('font-size', '10px').attr('font-weight', '500')
         .attr('stroke', 'rgba(20,50,10,0.75)').attr('stroke-width', '2.5').attr('paint-order', 'stroke fill')
         .text(value.name);
+      rootG.append('title').text(
+        value.description ? `${value.name}\n${value.description}` : value.name
+      );
+      rootG.on('mouseenter', function () {
+        d3.select(this).select('circle').attr('r', 5.5).attr('fill', '#c8e6c9');
+      }).on('mouseleave', function () {
+        d3.select(this).select('circle').attr('r', 3.5).attr('fill', '#a5d6a7');
+      });
     });
 
-    appendAddButton(decorLayer, cx + 100, cy + 16, () => onRequestCreate(undefined));
+    /* Bouton + idée : centré sous le tronc, hors du socle */
+    appendAddButton(decorLayer, cx, cy + 42, () => onRequestCreate(undefined));
+
+    /* Bouton + racine (admin) : à droite de la dernière racine, ou au centre si aucune */
+    if (isAdmin) {
+      const rightmostX = seeds.length > 0 ? cx + ((seeds.length - 1) / 2) * seedSpacing : cx;
+      const addTrunkX  = seeds.length > 0 ? rightmostX + 26 : cx;
+      appendAddButton(decorLayer, addTrunkX, cy + rootDepth, () => setShowCreateTrunk(true), '#f5a623');
+    }
 
     /* Layout tronc */
     const rootBranches = treeData.branches.filter(b => b.parentBranchId === null);
@@ -636,7 +670,7 @@ const TreeCanvas = ({
         .style('opacity', String(FOCUS_OPACITY)).style('filter', `blur(${FOCUS_BLUR}px)`);
     }
 
-  }, [tree, selectedId]);
+  }, [tree, selectedId, isAdmin]);
 
   const closeModal = () => { setSelectedDetail(null); setSelectedId(null); };
   const stage = selectedDetail ? LEVEL_TO_STAGE[selectedDetail.level] : null;
@@ -684,6 +718,21 @@ const TreeCanvas = ({
       {selectedDetail && stage === 'flower' && <FleurModal    idea={selectedDetail} onClose={closeModal} onVote={onVoteIdea} onAddAmendment={onAddAmendment} onPromote={handlePromote} onDelete={handleDelete} onUpdateIdea={onUpdateIdea} onUpdateAmendment={onUpdateAmendment} onDeleteAmendment={onDeleteAmendment} />}
       {selectedDetail && stage === 'fruit'  && <FruitModal    idea={selectedDetail} onClose={closeModal} onVote={onVoteIdea} onPromote={handlePromote} onDelete={handleDelete} onUpdateIdea={onUpdateIdea} />}
       {selectedDetail && stage === 'leaf'   && <FeuilleModal  idea={selectedDetail} onClose={closeModal} onDelete={handleDelete} onUpdateIdea={onUpdateIdea} />}
+
+      {selectedTrunkValue && (
+        <TrunkValueModal
+          trunkValue={selectedTrunkValue}
+          onClose={() => setSelectedTrunkValue(null)}
+          onUpdate={async (id, name, desc) => { await onUpdateTrunkValue(id, name, desc); setSelectedTrunkValue(null); }}
+          onDelete={async (id) => { await onDeleteTrunkValue(id); setSelectedTrunkValue(null); }}
+        />
+      )}
+      {showCreateTrunk && (
+        <CreateTrunkValueModal
+          onClose={() => setShowCreateTrunk(false)}
+          onSubmit={async (name, desc) => { await onCreateTrunkValue(name, desc); setShowCreateTrunk(false); }}
+        />
+      )}
 
       <TreeLegend />
     </div>
