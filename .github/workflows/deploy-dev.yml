@@ -1,0 +1,55 @@
+name: Build & Deploy DEV to Azure App Service
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+env:
+  AZURE_WEBAPP_NAME: arbre-intelligence-forum
+  DOTNET_VERSION: '10.0.x'
+  NODE_VERSION: '22.x'
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # ── Frontend ────────────────────────────────────────────────
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      # ── Backend ─────────────────────────────────────────────────
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+          cache: true
+          cache-dependency-path: ArbreIntelligence/**/*.csproj
+
+      - name: Publish backend (inclut wwwroot/)
+        run: |
+          dotnet publish ArbreIntelligence/ArbreIntelligence.csproj \
+            -c Release \
+            -o ./publish
+
+      # ── Deploy ──────────────────────────────────────────────────
+      - name: Deploy to Azure App Service (DEV)
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ env.AZURE_WEBAPP_NAME }}
+          publish-profile: ${{ secrets.AZURE_WEBAPP_PUBLISH_PROFILE_FORUM }}
+          package: ./publish
